@@ -1,0 +1,233 @@
+#!/bin/bash
+
+#############################################################################
+# Name: ora_sql.sh
+# Beschreibung: SQL-Ausführungstool für Oracle-Datenbanken.
+#              Unterstützt Benutzer-/SYSDBA-Authentifizierung und SQL-Dateien.
+# Autor: Aleksej Voronin
+# Datum: Oktober 2024
+# Version: 2.27
+#
+# Verwendung: ./oracle_script.sh [-u user] [SID] [command|file.sql]
+#
+# Beispiele:
+#   ./ora_sql.sh                          # Status als SYSDBA
+#   ./ora_sql.sh -u scott "select * ..."  # SQL als Benutzer
+#   ./ora_sql.sh script.sql               # SQL-Datei ausführen
+#############################################################################
+# --- Farbdefinitionen ---
+RED=$(tput setaf 1)
+GREEN=$(tput setaf 2)
+YELLOW=$(tput setaf 3)
+BLUE=$(tput setaf 4)
+BOLD=$(tput bold)
+RESET=$(tput sgr0)
+
+# --- Konfiguration ---
+ORATAB="/etc/oratab"
+
+# --- Hilfsfunktionen ---
+
+usage() {
+    cat << EOF
+ ${BOLD}${BLUE}Verwendung:${RESET} $0 [-u user] [SID] [command|file.sql]
+
+ ${BOLD}${YELLOW}Optionen:${RESET}
+  ${GREEN}-u user${RESET}     Verbindet als angegebener Benutzer (fordert Passwort zur Eingabe).
+               Ohne diese Option wird als SYSDBA verbunden.
+
+ ${BOLD}${YELLOW}Argumente:${RESET}
+  ${GREEN}SID${RESET}         Die Oracle SID (optional).
+  ${GREEN}command|file.sql${RESET} SQL-Befehl oder Pfad zu einer .sql Datei.
+
+ ${BOLD}${YELLOW}Beispiele:${RESET}
+  $0                                  # Status der Default-DB als SYSDBA
+  $0 -u system                        # Status als User SYSTEM (Passwortabfrage)
+  $0 ORCL 'select * from v\$version'  # SQL auf DB ORCL als SYSDBA
+  $0 -u scott ORCL my_script.sql      # Script als Scott auf DB ORCL
+
+EOF
+    exit 1
+}
+
+log_error() {
+    echo "${RED}FEHLER: $1${RESET}" >&2
+}
+
+log_info() {
+    echo "${BLUE}INFO: $1${RESET}"
+}
+
+# Prüft, ob ein String in einem Array enthalten ist (für SID Check)
+contains_element () {
+  local e match="$1"
+  shift
+  for e; do [[ "$e" == "$match" ]] && return 0; done
+  return 1
+}
+
+# --- SID Auswahl ---
+
+select_sid() {
+    # Lese SIDs aus oratab, filter Kommentare und leere Zeilen
+    local sids=($(awk -F: '!/^#/ && !/^$/ {print $1}' "$ORATAB"))
+
+    if [ ${#sids[@]} -eq 0 ]; then
+        log_error "Keine SIDs in $ORATAB gefunden."
+        exit 1
+    elif [ ${#sids[@]} -eq 1 ]; then
+        echo "${GREEN}Automatische Auswahl der einzigen SID: ${BOLD}${sids[0]}${RESET}"
+        ORACLE_SID=${sids[0]}
+    else
+        echo "${YELLOW}Verfügbare SIDs:${RESET}"
+        select sid in "${sids[@]}"; do
+            if [ -n "$sid" ]; then
+                ORACLE_SID=$sid
+                break
+            else
+                echo "${RED}Ungültige Auswahl.${RESET}"
+            fi
+        done
+    fi
+}
+
+# --- Hauptlogik ---
+
+# 1. Argumente parsen
+OPT_USER=""
+while getopts "u:h" opt; do
+  case $opt in
+    u) OPT_USER="$OPTARG" ;;
+    h) usage ;;
+    *) usage ;;
+  esac
+done
+shift $((OPTIND-1))
+
+# 2. SID und Kommando bestimmen
+# Mögliche Szenarien nach Shift:
+# 0 Args: Select SID, CMD='status'
+# 1 Arg : Ist es SID oder CMD?
+#         -> Wenn Arg in oratab -> SID=Arg, CMD='status'
+#         -> Wenn Arg Datei existiert -> Select SID, CMD=Arg
+#         -> Sonst -> Select SID, CMD=Arg
+# 2 Args: SID=$1, CMD=$2
+
+CMD=""
+if [ $# -eq 0 ]; then
+    select_sid
+    CMD="status"
+elif [ $# -eq 1 ]; then
+    ARG1="$1"
+    # Prüfen ob Arg1 eine SID ist
+    if grep -q "^${ARG1}:" "$ORATAB"; then
+        ORACLE_SID="$ARG1"
+        CMD="status"
+    else
+        # Arg1 ist kein SID, also CMD oder File. SID auswählen.
+        select_sid
+        CMD="$ARG1"
+    fi
+elif [ $# -eq 2 ]; then
+    ORACLE_SID="$1"
+    CMD="$2"
+else
+    log_error "Zu viele Argumente."
+    usage
+fi
+
+# 3. Umgebung setzen
+if [ -z "$ORACLE_SID" ]; then
+    log_error "ORACLE_SID konnte nicht bestimmt werden."
+    exit 1
+fi
+
+# ORACLE_HOME holen
+OH_LINE=$(grep "^${ORACLE_SID}:" "$ORATAB")
+if [ -z "$OH_LINE" ]; then
+    log_error "Konnte Eintrag für SID '$ORACLE_SID' nicht in $ORATAB finden."
+    exit 1
+fi
+
+export ORACLE_SID
+export ORACLE_HOME=$(echo "$OH_LINE" | cut -d: -f2)
+export PATH=$ORACLE_HOME/bin:$PATH
+export LD_LIBRARY_PATH=$ORACLE_HOME/lib  # Wichtig für manche Clients/OS
+
+echo "${GREEN}Umgebung gesetzt:${RESET} ORACLE_SID=$ORACLE_SID, ORACLE_HOME=$ORACLE_HOME"
+
+# Prüfen ob sqlplus existiert
+if ! command -v sqlplus &> /dev/null; then
+    log_error "sqlplus nicht gefunden in \$PATH ($PATH)."
+    exit 1
+fi
+
+# 4. Verbindungsaufbau (Credentials)
+CONNECT_STRING=""
+if [ -n "$OPT_USER" ]; then
+    # Passwort abfragen
+    echo -n "${BLUE}Passwort für ${BOLD}$OPT_USER${RESET}${BLUE}: ${RESET}"
+    read -s PASS
+    echo
+    # Hinweis: Für lokale DBs reicht oft "user/pass", für Remote "user/pass@TNS_ALIAS"
+    # Hier gehen wir von einer lokalen Installation aus (OS Auth oder Bezueh)
+    CONNECT_STRING="$OPT_USER/$PASS"
+else
+    # Default: / as sysdba
+    CONNECT_STRING="/ as sysdba"
+fi
+
+# 5. SQL Ausführung
+execute_sql() {
+    local sql_input="$1"
+    local is_file="$2"
+
+    # SQL*Plus Settings (WICHTIG: Kein Semikolon am Ende!)
+    local settings="set pagesize 1000 linesize 200 feedback off trimspool on heading on echo off"
+
+    if [ "$is_file" = "true" ]; then
+        if [ ! -f "$sql_input" ]; then
+            log_error "SQL-Datei '$sql_input' nicht gefunden."
+            return 1
+        fi
+        log_info "Führe Datei aus: $sql_input"
+        ( echo "$settings"; cat "$sql_input"; echo "exit;" ) | sqlplus -S "$CONNECT_STRING"
+    else
+        log_info "Führe Befehl aus: $sql_input"
+
+        # Automatisch Semikolon anhängen, falls fehlt
+        # Wir prüfen, ob der String nicht mit ; endet
+        if [[ "$sql_input" != *\; ]]; then
+            sql_input="${sql_input};"
+        fi
+
+        sqlplus -S "$CONNECT_STRING" <<EOF
+ $settings
+ $sql_input
+exit;
+EOF
+    fi
+}
+
+# Ausführung
+# Erkennung: Es ist eine Datei, wenn sie auf .sql endet ODER existiert
+IS_FILE=false
+if [[ "$CMD" == *.sql ]] || [ -f "$CMD" ]; then
+    IS_FILE=true
+fi
+
+# Führe SQL und fange Ausgabe ab
+OUTPUT=$(execute_sql "$CMD" "$IS_FILE" 2>&1)
+SQL_EXIT_CODE=$?
+
+# Fehleranalyse in der Ausgabe (da sqlplus bei SQL Fehlern oft Exit Code 0 liefert)
+if echo "$OUTPUT" | grep -qiE "ORA-[0-9]+|SP2-[0-9]+|TNS-[0-9]+"; then
+    echo "${RED}Ein Fehler ist aufgetreten:${RESET}"
+    echo "$OUTPUT" | while IFS= read -r line; do echo "${RED}${line}${RESET}"; done
+    exit 1
+fi
+
+# Erfolg
+echo "$OUTPUT"
+
+exit 0
